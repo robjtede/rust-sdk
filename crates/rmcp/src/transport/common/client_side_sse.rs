@@ -5,10 +5,11 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream::BoxStream};
-use sse_stream::{Error as SseError, Sse, SseStream};
+use sse_stream::{Error as SseError, Sse};
 use thiserror::Error;
+use tokio_util::codec::Decoder as _;
 
 use crate::model::ServerJsonRpcMessage;
 
@@ -18,125 +19,104 @@ pub type BoxedSseResponse = BoxStream<'static, Result<Sse, SseError>>;
 pub(crate) const DEFAULT_MAX_SSE_EVENT_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
-enum BoundedSseStreamError {
-    #[error(transparent)]
-    Source(Box<dyn std::error::Error + Send + Sync>),
-    #[error("SSE event exceeded the maximum size of {max_size} bytes")]
-    EventTooLarge { max_size: usize },
-}
-
-#[derive(Debug)]
-struct SseEventSizeLimiter {
+#[error("SSE event exceeded the maximum size of {max_size} bytes")]
+struct EventTooLarge {
     max_size: usize,
-    retained_size: usize,
-    line_size: usize,
-    line_is_comment: bool,
-    previous_was_cr: bool,
 }
 
-impl SseEventSizeLimiter {
-    fn new(max_size: usize) -> Self {
-        Self {
-            max_size,
-            retained_size: 0,
-            line_size: 0,
-            line_is_comment: false,
-            previous_was_cr: false,
-        }
-    }
-
-    fn observe(&mut self, chunk: &[u8]) -> Result<(), ()> {
-        for &byte in chunk {
-            if self.previous_was_cr {
-                self.previous_was_cr = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-
-            match byte {
-                b'\r' => {
-                    self.finish_line()?;
-                    self.previous_was_cr = true;
-                }
-                b'\n' => self.finish_line()?,
-                _ => {
-                    if self.line_size == 0 {
-                        self.line_is_comment = byte == b':';
-                    }
-                    self.line_size = self.line_size.saturating_add(1);
-                    self.check_limit()?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn finish_line(&mut self) -> Result<(), ()> {
-        if self.line_size == 0 {
-            self.retained_size = 0;
-        } else if !self.line_is_comment {
-            // The SSE parser inserts a newline when joining multiple data fields.
-            self.retained_size = self
-                .retained_size
-                .saturating_add(self.line_size)
-                .saturating_add(1);
-        }
-        self.line_size = 0;
-        self.line_is_comment = false;
-        self.check_limit()
-    }
-
-    fn check_limit(&self) -> Result<(), ()> {
-        if self.retained_size.saturating_add(self.line_size) > self.max_size {
-            Err(())
-        } else {
-            Ok(())
-        }
-    }
+/// Collect one frame for russe. Drop completed comment lines so keepalives do
+/// not count against the next message or accumulate in the decoder buffer.
+#[derive(Default)]
+struct SseFrame {
+    bytes: BytesMut,
+    line_start: usize,
+    skip_lf: bool,
+    seen_line: bool,
+    has_data: bool,
 }
 
-pin_project_lite::pin_project! {
-    struct BoundedSseByteStream<S> {
-        #[pin]
-        inner: S,
-        limiter: SseEventSizeLimiter,
-        failed: bool,
-    }
-}
+impl SseFrame {
+    fn next_event(&mut self, chunk: &mut Bytes, max_size: usize) -> Result<Option<Sse>, SseError> {
+        while !chunk.is_empty() {
+            if std::mem::take(&mut self.skip_lf) && chunk[0] == b'\n' {
+                chunk.advance(1);
+                continue;
+            }
 
-impl<S, E> Stream for BoundedSseByteStream<S>
-where
-    S: Stream<Item = Result<Bytes, E>>,
-    E: std::error::Error + Send + Sync + 'static,
-{
-    type Item = Result<Bytes, BoundedSseStreamError>;
+            let end = chunk.iter().position(|&byte| matches!(byte, b'\r' | b'\n'));
+            let len = end.unwrap_or(chunk.len());
+            let too_large = || SseError::Body(Box::new(EventTooLarge { max_size }));
+            if len > max_size.saturating_sub(self.bytes.len()) {
+                return Err(too_large());
+            }
 
-    fn poll_next(
-        self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let mut this = self.project();
-        if *this.failed {
-            return Poll::Ready(None);
+            self.bytes.extend_from_slice(&chunk[..len]);
+            chunk.advance(len);
+            if end.is_none() {
+                break;
+            }
+
+            self.skip_lf = chunk.get_u8() == b'\r';
+            if !std::mem::replace(&mut self.seen_line, true)
+                && self.bytes.starts_with(b"\xef\xbb\xbf")
+            {
+                self.bytes.advance(3);
+            }
+
+            let line = &self.bytes[self.line_start..];
+            if line.starts_with(b":") {
+                self.bytes.truncate(self.line_start);
+                continue;
+            }
+
+            if !line.is_empty() {
+                if self.bytes.len() == max_size {
+                    return Err(too_large());
+                }
+                self.has_data |= line == b"data" || line.starts_with(b"data:");
+                self.bytes.extend_from_slice(b"\n");
+                self.line_start = self.bytes.len();
+                continue;
+            }
+
+            if self.bytes.is_empty() {
+                continue;
+            }
+
+            if let Some(event) = self.decode()? {
+                return Ok(Some(event));
+            }
         }
 
-        match ready!(this.inner.as_mut().poll_next(cx)) {
-            Some(Ok(chunk)) => {
-                if this.limiter.observe(&chunk).is_err() {
-                    *this.failed = true;
-                    Poll::Ready(Some(Err(BoundedSseStreamError::EventTooLarge {
-                        max_size: this.limiter.max_size,
-                    })))
-                } else {
-                    Poll::Ready(Some(Ok(chunk)))
-                }
-            }
-            Some(Err(error)) => {
-                *this.failed = true;
-                Poll::Ready(Some(Err(BoundedSseStreamError::Source(Box::new(error)))))
-            }
-            None => Poll::Ready(None),
+        Ok(None)
+    }
+
+    fn decode(&mut self) -> Result<Option<Sse>, SseError> {
+        self.bytes.extend_from_slice(b"\n");
+        self.line_start = 0;
+        let has_data = std::mem::take(&mut self.has_data);
+        let event =
+            russe::Decoder::default()
+                .decode(&mut self.bytes)
+                .map_err(|error| match error {
+                    russe::Error::InvalidUtf8 { source } => SseError::Utf8Parse(source),
+                    error => SseError::Body(Box::new(error)),
+                })?;
+
+        match event {
+            Some(russe::Event::Message(message)) => Ok(Some(Sse {
+                data: has_data.then(|| message.data.to_string()),
+                event: message.event.map(|name| name.to_string()),
+                id: message.id.map(|id| id.to_string()),
+                retry: message
+                    .retry
+                    .map(|delay| u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+            })),
+            Some(russe::Event::Retry(delay)) => Ok(Some(Sse {
+                retry: Some(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+                ..Default::default()
+            })),
+            Some(russe::Event::Comment(_)) | None => Ok(None),
         }
     }
 }
@@ -146,22 +126,32 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let stream = BoundedSseByteStream {
-        inner: stream,
-        limiter: SseEventSizeLimiter::new(max_event_size),
-        failed: false,
-    };
-    SseStream::from_bytes_stream(stream).boxed()
+    let state = (Box::pin(stream), Bytes::new(), SseFrame::default());
+
+    futures::stream::try_unfold(
+        state,
+        move |(mut stream, mut chunk, mut frame)| async move {
+            loop {
+                if let Some(event) = frame.next_event(&mut chunk, max_event_size)? {
+                    return Ok(Some((event, (stream, chunk, frame))));
+                }
+
+                match stream.next().await {
+                    Some(Ok(bytes)) => chunk = bytes,
+                    Some(Err(error)) => return Err(SseError::Body(Box::new(error))),
+                    None => return Ok(None),
+                }
+            }
+        },
+    )
+    .boxed()
 }
 
 fn is_event_too_large_error(error: &SseError) -> bool {
     matches!(
         error,
         SseError::Body(error)
-            if matches!(
-                error.downcast_ref::<BoundedSseStreamError>(),
-                Some(BoundedSseStreamError::EventTooLarge { .. })
-            )
+            if error.is::<EventTooLarge>()
     )
 }
 
@@ -591,6 +581,30 @@ mod tests {
         fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
             Some(TestReconnectError::Sse(error))
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_sse_stream_preserves_fields_across_byte_boundaries() {
+        let wire = b"\xef\xbb\xbfid: 7\revent: endpoint\r\n: keepalive\ndata: first\ndata: second\nretry: 123\n\nretry: 456\n\nid: 8\n\ndata:\n\n";
+        let source = futures::stream::iter(
+            wire.chunks(1)
+                .map(|byte| Ok::<_, std::io::Error>(Bytes::from_static(byte))),
+        );
+        let mut events = bounded_sse_stream(source, 128);
+
+        let message = events.next().await.unwrap().unwrap();
+        assert_eq!(message.id.as_deref(), Some("7"));
+        assert_eq!(message.event.as_deref(), Some("endpoint"));
+        assert_eq!(message.data.as_deref(), Some("first\nsecond"));
+        assert_eq!(message.retry, Some(123));
+
+        assert_eq!(events.next().await.unwrap().unwrap().retry, Some(456));
+        assert_eq!(events.next().await.unwrap().unwrap().data, None);
+        assert_eq!(
+            events.next().await.unwrap().unwrap().data.as_deref(),
+            Some("")
+        );
+        assert!(events.next().await.is_none());
     }
 
     #[tokio::test]
