@@ -91,6 +91,7 @@ reqwest = { version = "0.13.2", default-features = false, features = [
   "stream",
 ], optional = true }
 
+russe = { version = "0.3.3", optional = true }
 sse-stream = { version = "0.2.4", optional = true }
 
 http = { version = "1", optional = true }
@@ -170,7 +171,7 @@ server-side-http = [
   "dep:http-body",
   "dep:http-body-util",
   "dep:bytes",
-  "dep:sse-stream",
+  "dep:russe",
   "tower",
   "base64",
 ]
@@ -178,7 +179,7 @@ server-side-http = [
 transport-worker = ["dep:tokio-stream"]
 
 # SSE stream parsing utilities (used by streamable HTTP client for SSE-formatted responses)
-client-side-sse = ["dep:sse-stream", "dep:http", "dep:bytes", "base64"]
+client-side-sse = ["dep:russe", "tokio-util/codec", "dep:sse-stream", "dep:http", "dep:bytes", "base64"]
 
 # Streamable HTTP client
 transport-streamable-http-client = ["client-side-sse", "transport-worker"]

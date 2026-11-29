@@ -1,11 +1,10 @@
 #![allow(dead_code)]
-use std::{convert::Infallible, fmt::Display, sync::Arc, time::Duration};
+use std::{convert::Infallible, fmt::Display, pin::Pin, sync::Arc, task::Poll, time::Duration};
 
 use bytes::{Buf, Bytes};
 use http::Response;
-use http_body::Body;
-use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
-use sse_stream::{KeepAlive, Sse, SseBody};
+use http_body::{Body, Frame};
+use http_body_util::{BodyExt, Empty, Full, StreamBody, combinators::BoxBody};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::http_header::{EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE};
@@ -29,52 +28,43 @@ pub(crate) fn accepted_response() -> Response<BoxBody<Bytes, Infallible>> {
         .body(Empty::new().boxed())
         .expect("valid response")
 }
-pin_project_lite::pin_project! {
-    struct TokioTimer {
-        #[pin]
-        sleep: tokio::time::Sleep,
-    }
-}
-impl Future for TokioTimer {
-    type Output = ();
-
-    fn poll(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        let this = self.project();
-        this.sleep.poll(cx)
-    }
-}
-impl sse_stream::Timer for TokioTimer {
-    fn from_duration(duration: Duration) -> Self {
-        Self {
-            sleep: tokio::time::sleep(duration),
-        }
-    }
-
-    fn reset(self: std::pin::Pin<&mut Self>, when: std::time::Instant) {
-        let this = self.project();
-        this.sleep.reset(tokio::time::Instant::from_std(when));
-    }
-}
 
 pin_project_lite::pin_project! {
-    struct CancelOnDropStream<S> {
+    struct SseResponseStream<S> {
         #[pin]
         inner: S,
+        keep_alive: Option<(Pin<Box<tokio::time::Sleep>>, Duration)>,
         _drop_guard: DropGuard,
     }
 }
 
-impl<S: futures::Stream> futures::Stream for CancelOnDropStream<S> {
-    type Item = S::Item;
+impl<S: futures::Stream<Item = ServerSseMessage>> futures::Stream for SseResponseStream<S> {
+    type Item = Result<Frame<Bytes>, Infallible>;
 
     fn poll_next(
-        self: std::pin::Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.project().inner.poll_next(cx)
+    ) -> Poll<Option<Self::Item>> {
+        let this = self.project();
+        let data = match this.inner.poll_next(cx) {
+            Poll::Ready(Some(message)) => message.into_sse_bytes(),
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => {
+                let Some((timer, _)) = this.keep_alive.as_mut() else {
+                    return Poll::Pending;
+                };
+                std::task::ready!(timer.as_mut().poll(cx));
+                Bytes::from_static(b":\n\n")
+            }
+        };
+
+        if let Some((timer, interval)) = this.keep_alive {
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + *interval);
+        }
+
+        Poll::Ready(Some(Ok(Frame::data(data))))
     }
 }
 
@@ -93,6 +83,26 @@ pub struct ServerSseMessage {
 }
 
 impl ServerSseMessage {
+    fn into_sse_bytes(self) -> Bytes {
+        let data = self
+            .message
+            .map(|msg| serde_json::to_string(msg.as_ref()).expect("valid message"));
+        // A custom session manager can supply an ID. Omit an invalid ID so the
+        // client can still receive the JSON-RPC message.
+        let id = self.event_id.filter(|id| !id.contains(['\0', '\r', '\n']));
+        let event = russe::Event::Message(russe::Message {
+            data: data.unwrap_or_default().into(),
+            id: id.map(Into::into),
+            event: None,
+            retry: self.retry,
+        });
+
+        event
+            .into_bytestring()
+            .expect("valid SSE fields")
+            .into_bytes()
+    }
+
     /// Create a message carrying a JSON-RPC response/notification with an event ID.
     pub fn new(event_id: impl Into<String>, message: ServerJsonRpcMessage) -> Self {
         Self {
@@ -138,37 +148,10 @@ pub(crate) fn sse_stream_response(
     ct: CancellationToken,
 ) -> Response<BoxBody<Bytes, Infallible>> {
     use futures::StreamExt;
-    let cancelled = ct.clone();
-    let stream = stream
-        .map(|message| {
-            let mut sse = if let Some(ref msg) = message.message {
-                let data = serde_json::to_string(msg.as_ref()).expect("valid message");
-                Sse::default().data(data)
-            } else {
-                // Priming event: empty data per SEP-1699 (just "data:\n")
-                Sse::default().data("")
-            };
-
-            sse.id = message.event_id;
-
-            if let Some(retry) = message.retry {
-                sse.retry = Some(retry.as_millis() as u64);
-            }
-
-            Result::<Sse, Infallible>::Ok(sse)
-        })
-        .take_until(async move { cancelled.cancelled().await });
-    let stream = CancelOnDropStream {
-        inner: stream,
+    let stream = SseResponseStream {
+        inner: stream.take_until(ct.clone().cancelled_owned()),
+        keep_alive: keep_alive.map(|duration| (Box::pin(tokio::time::sleep(duration)), duration)),
         _drop_guard: ct.drop_guard(),
-    };
-    let stream = SseBody::new(stream);
-
-    let stream = match keep_alive {
-        Some(duration) => stream
-            .with_keep_alive::<TokioTimer>(KeepAlive::new().interval(duration))
-            .boxed(),
-        None => stream.boxed(),
     };
 
     Response::builder()
@@ -176,7 +159,7 @@ pub(crate) fn sse_stream_response(
         .header(http::header::CONTENT_TYPE, EVENT_STREAM_MIME_TYPE)
         .header(http::header::CACHE_CONTROL, "no-cache")
         .header("X-Accel-Buffering", "no")
-        .body(stream)
+        .body(BoxBody::new(StreamBody::new(stream)))
         .expect("valid response")
 }
 
@@ -296,6 +279,51 @@ mod tests {
             id: RequestId::Number(1),
             result: ServerResult::EmptyResult(EmptyResult {}),
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_resets_after_data_and_stops_on_cancel() {
+        use futures::FutureExt as _;
+
+        let interval = Duration::from_secs(10);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let ct = CancellationToken::new();
+        let mut body = sse_stream_response(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+            Some(interval),
+            ct.clone(),
+        )
+        .into_body();
+
+        tokio::time::advance(interval / 2).await;
+        tx.send(ServerSseMessage::priming("0", interval))
+            .await
+            .unwrap();
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame, "id: 0\nretry: 10000\ndata: \n\n");
+
+        tokio::time::advance(interval / 2).await;
+        assert!(body.frame().now_or_never().is_none());
+        tokio::time::advance(interval / 2).await;
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            ":\n\n"
+        );
+
+        ct.cancel();
+        assert!(body.frame().await.is_none());
+    }
+
+    #[test]
+    fn invalid_event_id_preserves_message() {
+        let message = dummy_message();
+        let expected = ServerSseMessage::from_message(message.clone()).into_sse_bytes();
+        for id in ["bad\0id", "bad\rid", "bad\nid"] {
+            assert_eq!(
+                ServerSseMessage::new(id, message.clone()).into_sse_bytes(),
+                expected
+            );
+        }
     }
 
     #[test]
